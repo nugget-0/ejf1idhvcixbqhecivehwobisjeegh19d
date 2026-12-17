@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_desc">Aegis uses this to see which app is open so it can enforce the time limits and blocks set by the parent. It does not read screen content.</string>
+</resources>
