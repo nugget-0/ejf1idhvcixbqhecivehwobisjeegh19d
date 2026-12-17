@@ -12,6 +12,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -30,9 +31,25 @@ import java.util.Locale
 class AegisService : AccessibilityService() {
 
     // ---- config held in memory (refreshed by poll) ----
-    private var defaultBudget: Int? = null          // seconds, null = unlimited
+    private var defaultBudget: Int? = null          // seconds, null = unlimited (per-app fallback)
+    private var globalBudget: Int? = null           // seconds, total across all apps
+    private var blockedSites: List<String> = emptyList()
     private var pollInterval = 15                    // seconds
     private var lockedNow = false
+
+    private val browserPkgs = setOf(
+        "com.android.chrome", "com.chrome.beta", "com.chrome.dev", "com.chrome.canary",
+        "com.sec.android.app.sbrowser", "org.mozilla.firefox", "com.microsoft.emmx",
+        "com.opera.browser", "com.opera.mini.native", "com.brave.browser",
+        "com.duckduckgo.mobile.android", "com.google.android.googlequicksearchbox"
+    )
+    private val urlBarIds = listOf(
+        "com.android.chrome:id/url_bar",
+        "com.sec.android.app.sbrowser:id/location_bar_edit_text",
+        "com.microsoft.emmx:id/url_bar",
+        "com.brave.browser:id/url_bar",
+        "org.mozilla.firefox:id/mozac_browser_toolbar_url_view"
+    )
     private data class AppCfg(val blocked: Boolean, val alwaysAllow: Boolean, val budget: Int?)
     private var apps: Map<String, AppCfg> = emptyMap()
     private data class Sched(val days: Set<Int>, val start: Int, val end: Int, val mode: String)
@@ -67,14 +84,21 @@ class AegisService : AccessibilityService() {
     // ---- foreground detection ----
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         val pkg = event.packageName?.toString() ?: return
-        if (pkg == packageName) { hideOverlay(); return }
-        // ignore pure dialogs/keyboards that report no new launchable app
-        accumulate()
-        fgPkg = pkg
-        if (pkg in whitelist) { hideOverlay(); return }
-        enforce(pkg)
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                if (pkg == packageName) { hideOverlay(); return }
+                accumulate()
+                fgPkg = pkg
+                if (pkg in whitelist) { hideOverlay(); return }
+                if (pkg in browserPkgs) checkBrowser(pkg)
+                enforce(pkg)
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                // catch in-browser navigation to a blocked site without an app switch
+                if (pkg == fgPkg && pkg in browserPkgs) checkBrowser(pkg)
+            }
+        }
     }
 
     override fun onInterrupt() {}
@@ -127,7 +151,11 @@ class AegisService : AccessibilityService() {
         if (cfg?.blocked == true) return "This app is blocked"
         if (lockedNow) return "Everything is locked right now"
         if (scheduleActive()) return "It's downtime right now"
-        val budget = cfg?.budget ?: defaultBudget ?: return null   // no limit
+        globalBudget?.let { gb ->
+            val totalUsed = usage.values.sum()
+            if (totalUsed >= gb + globalGrant) return "Daily screen time is up"
+        }
+        val budget = cfg?.budget ?: defaultBudget ?: return null   // no per-app limit
         val used = usage[pkg] ?: 0
         val allowed = budget + globalGrant + (perPkgGrant[pkg] ?: 0)
         return if (used >= allowed) "Time's up for today" else null
@@ -251,6 +279,12 @@ class AegisService : AccessibilityService() {
         pollInterval = s.optInt("poll_interval", 15).coerceAtLeast(5)
         lockedNow = s.optBoolean("locked_now", false)
         defaultBudget = if (s.isNull("default_daily_budget")) null else s.optInt("default_daily_budget")
+        globalBudget = if (s.isNull("global_daily_budget")) null else s.optInt("global_daily_budget")
+        val bs = ArrayList<String>()
+        s.optJSONArray("blocked_sites")?.let { for (i in 0 until it.length()) {
+            val v = it.optString(i).trim().lowercase(); if (v.isNotEmpty()) bs.add(v)
+        } }
+        blockedSites = bs
 
         val a = HashMap<String, AppCfg>()
         r.optJSONArray("apps")?.let { arr ->
@@ -346,6 +380,42 @@ class AegisService : AccessibilityService() {
     private fun toMins(hhmm: String): Int {
         val parts = hhmm.split(":")
         return try { parts[0].toInt() * 60 + parts[1].toInt() } catch (_: Exception) { 0 }
+    }
+
+    // ---- website blocking (reads the browser address bar) ----
+    private fun checkBrowser(pkg: String) {
+        if (blockedSites.isEmpty()) return
+        val root = try { rootInActiveWindow } catch (_: Exception) { null } ?: return
+        val url = extractUrl(root)?.lowercase() ?: return
+        val hit = blockedSites.firstOrNull { url.contains(it) } ?: return
+        main.post {
+            showOverlay(pkg, "\u201C$hit\u201D is blocked")
+            performGlobalAction(GLOBAL_ACTION_HOME)
+        }
+    }
+
+    private fun extractUrl(root: AccessibilityNodeInfo): String? {
+        for (id in urlBarIds) {
+            val nodes = try { root.findAccessibilityNodeInfosByViewId(id) } catch (_: Exception) { null }
+            if (!nodes.isNullOrEmpty()) {
+                val t = nodes[0].text?.toString()
+                if (!t.isNullOrBlank()) return t
+            }
+        }
+        return scanForUrl(root, 0)
+    }
+
+    private val urlLike = Regex("[a-z0-9-]+\\.[a-z]{2,}")
+    private fun scanForUrl(node: AccessibilityNodeInfo?, depth: Int): String? {
+        if (node == null || depth > 6) return null
+        val t = node.text?.toString()
+        if (t != null && !t.contains(' ') && (t.startsWith("http") || urlLike.containsMatchIn(t.lowercase())))
+            return t
+        for (i in 0 until node.childCount) {
+            val r = scanForUrl(node.getChild(i), depth + 1)
+            if (r != null) return r
+        }
+        return null
     }
 
     private fun buildWhitelist() {
