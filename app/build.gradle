@@ -28,9 +28,22 @@ android {
         jvmTarget = '17'
     }
 
+    signingConfigs {
+        stable {
+            storeFile file('aegis.keystore')
+            storePassword 'aegis123'
+            keyAlias 'aegis'
+            keyPassword 'aegis123'
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig signingConfigs.stable
+        }
         release {
             minifyEnabled false
+            signingConfig signingConfigs.stable
         }
     }
 }
