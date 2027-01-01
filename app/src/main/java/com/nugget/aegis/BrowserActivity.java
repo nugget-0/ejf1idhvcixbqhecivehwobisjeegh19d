@@ -794,7 +794,7 @@ public class BrowserActivity extends Activity {
     protected void onPause() {
         super.onPause();
         timer.removeCallbacks(ruleCheck);
-        setVisible(false);
+        setBrowsing(false);
         web().onPause();
         saveTabs();
         CookieManager.getInstance().flush();
@@ -803,13 +803,13 @@ public class BrowserActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        setVisible(true);
+        setBrowsing(true);
         if (!blocked) web().onResume();
         timer.post(ruleCheck);
     }
 
     /** Bank the time so far against the right app before switching over. */
-    void setVisible(boolean now) {
+    void setBrowsing(boolean now) {
         AegisService s = AegisService.instance;
         if (s != null) s.countNow();
         visible = now;
