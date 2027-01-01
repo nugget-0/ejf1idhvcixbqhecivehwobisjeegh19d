@@ -80,6 +80,11 @@ class MainActivity : Activity() {
             setPadding(0, 0, 0, 40)
         })
 
+        root.addView(Button(this).apply {
+            text = "\uD83C\uDF10 Open browser"
+            setOnClickListener { startActivity(Intent(this@MainActivity, BrowserActivity::class.java)) }
+        })
+
         root.addView(sectionLabel("PERMISSIONS NEEDED"))
         accBtn = Button(this).apply {
             text = "Turn on blocking (Accessibility)"

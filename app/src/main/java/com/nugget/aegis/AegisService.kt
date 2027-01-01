@@ -30,10 +30,20 @@ import java.util.Locale
  */
 class AegisService : AccessibilityService() {
 
+    companion object {
+        /** Made-up package name so the built-in browser gets its own row, limits and usage. */
+        const val BROWSER_PKG = "com.nugget.aegis.browser"
+        const val BROWSER_LABEL = "Aegis Browser"
+        const val BROWSER_OFF = "Aegis Browser is off until a parent unblocks it on the dashboard"
+
+        /** The running service, or null while Accessibility is off. */
+        @Volatile @JvmField var instance: AegisService? = null
+    }
+
     // ---- config held in memory (refreshed by poll) ----
     private var defaultBudget: Int? = null          // seconds, null = unlimited (per-app fallback)
     private var globalBudget: Int? = null           // seconds, total across all apps
-    private var blockedSites: List<String> = emptyList()
+    @Volatile private var blockedSites: List<String> = emptyList()
     private var pollInterval = 15                    // seconds
     private var lockedNow = false
 
@@ -56,10 +66,11 @@ class AegisService : AccessibilityService() {
     private var schedules: List<Sched> = emptyList()
     private var globalGrant = 0
     private var perPkgGrant: Map<String, Int> = emptyMap()
-    private var appLabels: MutableMap<String, String> = mutableMapOf()
+    private var appLabels: MutableMap<String, String> = mutableMapOf(BROWSER_PKG to BROWSER_LABEL)
 
     // ---- runtime state ----
-    private val usage = HashMap<String, Int>()       // pkg -> seconds today
+    // concurrent: the sync thread writes it while the main thread reads it
+    private val usage = java.util.concurrent.ConcurrentHashMap<String, Int>()       // pkg -> seconds today
     private var usageDay = today()
     private var fgPkg: String? = null
     private var lastTick = System.currentTimeMillis()
@@ -78,8 +89,29 @@ class AegisService : AccessibilityService() {
         loadUsage()
         loadConfigCache()
         lastPoll = 0L
+        instance = this
         main.post(ticker)
     }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        instance = null
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        instance = null
+        super.onDestroy()
+    }
+
+    // ---- built-in browser (BrowserActivity blocks itself using these) ----
+    fun browserReason(): String? = decide(BROWSER_PKG)
+
+    fun blockedSite(url: String): String? {
+        val u = url.lowercase()
+        return blockedSites.firstOrNull { u.contains(it) }
+    }
+
+    fun countNow() = accumulate()
 
     // ---- foreground detection ----
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -109,7 +141,8 @@ class AegisService : AccessibilityService() {
             try {
                 rolloverIfNewDay()
                 accumulate()
-                fgPkg?.let { if (it !in whitelist) enforce(it) }
+                // while our own browser is up, fgPkg is just the app used before it
+                if (!BrowserActivity.visible) fgPkg?.let { if (it !in whitelist) enforce(it) }
                 saveUsage()
                 val now = System.currentTimeMillis()
                 if (now - lastPoll >= pollInterval * 1000L) {
@@ -125,7 +158,7 @@ class AegisService : AccessibilityService() {
         val now = System.currentTimeMillis()
         val delta = ((now - lastTick) / 1000L).toInt()
         lastTick = now
-        val p = fgPkg ?: return
+        val p = (if (BrowserActivity.visible) BROWSER_PKG else fgPkg) ?: return
         if (p in whitelist || delta <= 0 || delta > 120) return
         usage[p] = (usage[p] ?: 0) + delta
     }
@@ -147,6 +180,8 @@ class AegisService : AccessibilityService() {
     private fun decide(pkg: String): String? {
         if (pkg in whitelist) return null
         val cfg = apps[pkg]
+        // off by default: it must never be a way around a browser that's already blocked
+        if (pkg == BROWSER_PKG && cfg == null) return BROWSER_OFF
         if (cfg?.alwaysAllow == true) return null
         if (cfg?.blocked == true) return "This app is blocked"
         if (lockedNow) return "Everything is locked right now"
@@ -332,7 +367,7 @@ class AegisService : AccessibilityService() {
         }
         saveConfigCache(r)
         // re-check current app immediately against fresh config
-        fgPkg?.let { if (it !in whitelist) enforce(it) }
+        if (!BrowserActivity.visible) fgPkg?.let { if (it !in whitelist) enforce(it) }
     }
 
     // ---- persistence (survive service restarts within a day) ----
